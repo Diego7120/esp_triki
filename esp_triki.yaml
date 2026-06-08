@@ -1,0 +1,509 @@
+# =============================================================================
+# Triki IMU – ESPHome Bridge
+# =============================================================================
+# ESP32 łączy się z kapslem Triki przez BLE, dekoduje ramki IMU
+# i wykrywa gesty. Gesty dostępne są jako encja text_sensor w HA
+# przez natywne API ESPHome (bez MQTT).
+#
+# PRZED UŻYCIEM:
+# 1. Wpisz swoje dane WiFi poniżej.
+# 2. Znajdź adres MAC Triki:
+#    - Wgraj konfigurację z sekcją esp32_ble_tracker (włączoną poniżej).
+#    - Otwórz Logs w ESPHome UI, naciśnij przycisk na kapslu.
+#    - Znajdź linię: "Found device Triki... MAC: AA:BB:CC:DD:EE:FF"
+#    - Wpisz ten adres w sekcji ble_client -> mac_address poniżej.
+# 3. Wgraj gotową konfigurację.
+# =============================================================================
+
+esphome:
+  name: triki
+  friendly_name: triki
+
+esp32:
+  board: m5stack-atom
+  framework:
+    type: arduino
+
+# Enable logging
+logger:
+  level: INFO
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: ""
+
+ota:
+  - platform: esphome
+    password: ""
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Triki Fallback Hotspot"
+    password: ""
+
+captive_portal:
+
+# ---------------------------------------------------------------------------
+# Zmienne globalne – stan detektora gestów + bufor ramek BLE
+# ---------------------------------------------------------------------------
+globals:
+  # --- bufor bajtów BLE ---
+  - id: g_buf
+    type: std::vector<uint8_t>
+    restore_value: false
+
+  # --- liczba odrzuconych próbek startowych ---
+  - id: g_discarded
+    type: int
+    initial_value: '0'
+    restore_value: false
+
+  # --- detektor obrotu ---
+  - id: g_rot_state
+    type: int          # 0 = IDLE, 1 = ROTATING
+    initial_value: '0'
+    restore_value: false
+  - id: g_rot_accum
+    type: float
+    initial_value: '0.0'
+    restore_value: false
+  - id: g_rot_axis
+    type: int          # 0 = brak, 1 = X, 2 = Y, 3 = Z
+    initial_value: '0'
+    restore_value: false
+  - id: g_rot_sign
+    type: int          # +1 lub -1
+    initial_value: '0'
+    restore_value: false
+  - id: g_idle_samples
+    type: int
+    initial_value: '0'
+    restore_value: false
+
+  # --- detektor odwrócenia ---
+  - id: g_az_ema
+    type: float
+    initial_value: '0.0'
+    restore_value: false
+  - id: g_az_ema_init
+    type: bool
+    initial_value: 'false'
+    restore_value: false
+  - id: g_az_state
+    type: int          # 0 = nieznany, 1 = GORA, 2 = DOL
+    initial_value: '0'
+    restore_value: false
+
+  # --- detektor podrzucenia ---
+  - id: g_ff_start_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: g_ff_active
+    type: bool
+    initial_value: 'false'
+    restore_value: false
+
+  # --- cooldowny (ms) ---
+  - id: g_last_rot_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: g_last_flip_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+  - id: g_last_toss_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+
+  # --- czas ostatniej aktywności (ms) ---
+  - id: g_last_activity_ms
+    type: uint32_t
+    initial_value: '0'
+    restore_value: false
+
+# ---------------------------------------------------------------------------
+# BLE Tracker – tylko do wykrycia MAC (możesz wyłączyć po znalezieniu MAC)
+# ---------------------------------------------------------------------------
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 320ms
+    window: 300ms
+    active: true
+    continuous: true
+  on_ble_advertise:
+    - then:
+        - lambda: |-
+            std::string name = x.get_name();
+            std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+            if (name.find("triki") != std::string::npos) {
+              ESP_LOGI("triki_scan", "Found device: %s  MAC: %s",
+                       x.get_name().c_str(),
+                       x.address_str().c_str());
+            }
+
+# ---------------------------------------------------------------------------
+# BLE Client – połączenie z Triki
+# ---------------------------------------------------------------------------
+ble_client:
+  - mac_address: "AA:BB:CC:DD:EE:FF"   # Triki (RANDOM)
+    id: triki_ble
+    on_connect:
+      - delay: 600ms
+      - lambda: |-
+          ESP_LOGI("triki", "Połączono z Triki – resetuję stan detektora");
+          id(g_buf).clear();
+          id(g_discarded)    = 0;
+          id(g_rot_state)    = 0;
+          id(g_rot_accum)    = 0.0f;
+          id(g_idle_samples) = 0;
+          id(g_az_ema_init)  = false;
+          id(g_az_state)     = 0;
+          id(g_ff_active)    = false;
+          id(g_last_activity_ms) = millis();
+      - ble_client.ble_write:
+          id: triki_ble
+          service_uuid: "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+          characteristic_uuid: "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+          value: [0x20, 0x10, 0x00, 0xD0, 0x07, 0x68, 0x00, 0x03]
+    on_disconnect:
+      - lambda: |-
+          ESP_LOGW("triki", "Rozłączono z Triki – blokuję reconnect na 310 s");
+          id(triki_status).publish_state(false);
+          id(g_last_activity_ms) = 0;
+          id(triki_ble).set_enabled(false);
+      - delay: 310s
+      - lambda: |-
+          ESP_LOGI("triki", "Odblokuję reconnect z Triki");
+          id(triki_ble).set_enabled(true);
+
+# ---------------------------------------------------------------------------
+# Sensor BLE – odczyt notyfikacji NUS TX (strumień IMU) + bateria
+# ---------------------------------------------------------------------------
+sensor:
+  # Bateria – standardowa charakterystyka BLE Battery Level (jeśli Triki ją udostępnia)
+  - platform: ble_client
+    type: characteristic
+    id: triki_battery_ble
+    internal: false
+    ble_client_id: triki_ble
+    service_uuid: "180F"
+    characteristic_uuid: "2A19"
+    name: "Triki bateria"
+    unit_of_measurement: "%"
+    icon: "mdi:battery-bluetooth"
+    accuracy_decimals: 0
+    notify: false
+    update_interval: 60s
+    lambda: |-
+      if (x.size() >= 1) return (float)x[0];
+      return NAN;
+
+  - platform: ble_client
+    type: characteristic
+    id: triki_raw_sensor
+    internal: true                        # nie eksportuj do HA – tylko wewnętrzny
+    ble_client_id: triki_ble
+    service_uuid:        "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+    characteristic_uuid: "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+    notify: true
+    lambda: |-
+      // ----------------------------------------------------------------
+      // Stałe (portowane z triki_reader.py)
+      // ----------------------------------------------------------------
+      static constexpr float GYRO_SCALE   = 131.0f;
+      static constexpr float ACCEL_SCALE  = 2048.0f;
+      static constexpr float SAMPLE_DT    = 1.0f / 104.0f;
+      static constexpr int   STARTUP_DISC = 20;
+
+      // progi gestów
+      static constexpr float GYRO_ARM   = 18.0f;
+      static constexpr float GYRO_IDLE  = 8.0f;
+      static constexpr float ROT_DEG    = 10.0f;
+      static constexpr int   IDLE_SMPL  = 5;
+      static constexpr float FLIP_ALPHA = 0.05f;
+      static constexpr float FLIP_G     = 0.65f;
+      static constexpr float FF_G       = 0.35f;
+      static constexpr uint32_t FF_MS   = 60;
+
+      // cooldowny
+      static constexpr uint32_t CD_ROT  = 500;
+      static constexpr uint32_t CD_FLIP = 1500;
+      static constexpr uint32_t CD_TOSS = 1000;
+
+      // ----------------------------------------------------------------
+      // Lokalne referencje do zmiennych globalnych
+      // ----------------------------------------------------------------
+      auto& buf          = id(g_buf);
+      int&  discarded    = id(g_discarded);
+      int&  rot_state    = id(g_rot_state);
+      float& rot_accum   = id(g_rot_accum);
+      int&  rot_axis     = id(g_rot_axis);
+      int&  rot_sign     = id(g_rot_sign);
+      int&  idle_samples = id(g_idle_samples);
+      float& az_ema      = id(g_az_ema);
+      bool& az_ema_init  = id(g_az_ema_init);
+      int&  az_state     = id(g_az_state);
+      uint32_t& ff_start_ms  = id(g_ff_start_ms);
+      bool& ff_active        = id(g_ff_active);
+      uint32_t& last_rot_ms  = id(g_last_rot_ms);
+      uint32_t& last_flip_ms = id(g_last_flip_ms);
+      uint32_t& last_toss_ms = id(g_last_toss_ms);
+      uint32_t& last_activity_ms = id(g_last_activity_ms);
+
+      // ----------------------------------------------------------------
+      // Buforowanie bajtów BLE
+      // ----------------------------------------------------------------
+      for (auto b : x) buf.push_back(b);
+
+      // ----------------------------------------------------------------
+      // Wyciąganie kompletnych 14-bajtowych ramek IMU
+      // ----------------------------------------------------------------
+      while (true) {
+        // Szukaj nagłówka 0x22 0x00
+        int hdr = -1;
+        for (size_t i = 0; i + 1 < buf.size(); i++) {
+          if (buf[i] == 0x22 && buf[i+1] == 0x00) { hdr = (int)i; break; }
+        }
+        if (hdr < 0) { buf.clear(); break; }
+        if (hdr > 0) buf.erase(buf.begin(), buf.begin() + hdr);
+        if (buf.size() < 14) break;
+
+        // Odczyt 6×int16 LE (bajty 2–13)
+        auto rd16 = [&](int off) -> int16_t {
+          return (int16_t)(buf[off] | (buf[off+1] << 8));
+        };
+        float gx = rd16(2) / GYRO_SCALE;
+        float gy = rd16(4) / GYRO_SCALE;
+        float gz = rd16(6) / GYRO_SCALE;
+        float ax = rd16(8)  / ACCEL_SCALE;
+        float ay = rd16(10) / ACCEL_SCALE;
+        float az = rd16(12) / ACCEL_SCALE;
+        buf.erase(buf.begin(), buf.begin() + 14);
+
+        // Odrzuć próbki startowe
+        if (discarded < STARTUP_DISC) { discarded++; continue; }
+
+        uint32_t now_ms = millis();
+        float gyro_mag  = sqrtf(gx*gx + gy*gy + gz*gz);
+        float accel_mag = sqrtf(ax*ax + ay*ay + az*az);
+
+        // --------------------------------------------------------------
+        // Detektor obrotu
+        // --------------------------------------------------------------
+        if (rot_state == 0) {  // IDLE
+          if (gyro_mag >= GYRO_ARM && (now_ms - last_rot_ms) >= CD_ROT) {
+            // wyznacz dominującą oś
+            float vals[3] = {fabsf(gx), fabsf(gy), fabsf(gz)};
+            int ax_idx = (vals[1] > vals[0]) ? 1 : 0;
+            if (vals[2] > vals[ax_idx]) ax_idx = 2;
+            rot_axis     = ax_idx + 1;  // 1=X, 2=Y, 3=Z
+            float av     = (ax_idx == 0) ? gx : (ax_idx == 1) ? gy : gz;
+            rot_sign     = (av > 0) ? 1 : -1;
+            rot_accum    = av * SAMPLE_DT;
+            idle_samples = 0;
+            rot_state    = 1;  // ROTATING
+          }
+        } else {  // ROTATING
+          float av = (rot_axis == 1) ? gx : (rot_axis == 2) ? gy : gz;
+          if (gyro_mag < GYRO_IDLE) {
+            idle_samples++;
+            if (idle_samples >= IDLE_SMPL) {
+              if ((now_ms - last_rot_ms) >= CD_ROT
+                  && fabsf(rot_accum) >= ROT_DEG) {
+                std::string gesture = (rot_sign > 0) ? "OBROT_PRAWO" : "OBROT_LEWO";
+                id(triki_gesture_sensor).publish_state(gesture);
+                if (rot_sign > 0) {
+                  id(triki_obrot_prawo).publish_state(true);
+                  id(s_off_obrot_prawo).execute();
+                } else {
+                  id(triki_obrot_lewo).publish_state(true);
+                  id(s_off_obrot_lewo).execute();
+                }
+                last_rot_ms      = now_ms;
+                last_activity_ms = now_ms;
+                ESP_LOGI("triki", "Gest: %s (accum=%.1f deg)", gesture.c_str(), rot_accum);
+              }
+              rot_state    = 0;
+              rot_accum    = 0.0f;
+              idle_samples = 0;
+            }
+          } else {
+            idle_samples = 0;
+            rot_accum   += av * SAMPLE_DT;
+          }
+        }
+
+        // --------------------------------------------------------------
+        // Detektor odwrócenia (EMA accelZ)
+        // --------------------------------------------------------------
+        if (!az_ema_init) { az_ema = az; az_ema_init = true; }
+        else az_ema = FLIP_ALPHA * az + (1.0f - FLIP_ALPHA) * az_ema;
+
+        int new_state = 0;
+        if      (az_ema >  FLIP_G) new_state = 1;  // GORA
+        else if (az_ema < -FLIP_G) new_state = 2;  // DOL
+
+        if (new_state != 0 && new_state != az_state) {
+          if (az_state != 0 && (now_ms - last_flip_ms) >= CD_FLIP) {
+            id(triki_gesture_sensor).publish_state("ODWROCENIE");
+            id(triki_odwrocenie_bs).publish_state(true);
+            id(s_off_odwrocenie).execute();
+            last_flip_ms = now_ms;
+            last_activity_ms = now_ms;
+            // Zresetuj detektor obrotu – obrót podczas przekręcania to nie gest
+            rot_state    = 0;
+            rot_accum    = 0.0f;
+            idle_samples = 0;
+            last_rot_ms  = now_ms;  // cooldown rotacji po odwróceniu
+            ESP_LOGI("triki", "Gest: ODWROCENIE");
+          }
+          az_state = new_state;
+        }
+
+        // --------------------------------------------------------------
+        // Detektor podrzucenia (swobodny spadek)
+        // --------------------------------------------------------------
+        if (accel_mag < FF_G) {
+          if (!ff_active) { ff_active = true; ff_start_ms = now_ms; }
+          else if ((now_ms - ff_start_ms) >= FF_MS
+                   && (now_ms - last_toss_ms) >= CD_TOSS) {
+            id(triki_gesture_sensor).publish_state("PODRZUCENIE");
+            id(triki_podrzucenie_bs).publish_state(true);
+            id(s_off_podrzucenie).execute();
+            last_toss_ms = now_ms;
+            last_activity_ms = now_ms;
+            ff_active    = false;
+            ESP_LOGI("triki", "Gest: PODRZUCENIE");
+          }
+        } else {
+          ff_active = false;
+        }
+      }  // while
+
+      return NAN;  // sensor wewnętrzny – nie raportuje wartości liczbowej
+
+# ---------------------------------------------------------------------------
+# Text sensor – ostatni wykryty gest (widoczny w HA)
+# ---------------------------------------------------------------------------
+text_sensor:
+  - platform: template
+    id: triki_gesture_sensor
+    name: "Triki ostatni gest"
+    icon: "mdi:gesture-tap"
+
+# ---------------------------------------------------------------------------
+# Binary sensor – status połączenia BLE + czujniki gestów (pulse 1 s)
+# ---------------------------------------------------------------------------
+binary_sensor:
+  - platform: template
+    id: triki_status
+    name: "Triki połączony"
+    device_class: connectivity
+    icon: "mdi:bluetooth-connect"
+    lambda: |-
+      return id(triki_ble).connected();
+
+  - platform: template
+    id: triki_obrot_prawo
+    name: "Triki obrót prawo"
+    device_class: motion
+    icon: "mdi:rotate-right"
+
+  - platform: template
+    id: triki_obrot_lewo
+    name: "Triki obrót lewo"
+    device_class: motion
+    icon: "mdi:rotate-left"
+
+  - platform: template
+    id: triki_odwrocenie_bs
+    name: "Triki odwrócenie"
+    device_class: motion
+    icon: "mdi:swap-vertical"
+
+  - platform: template
+    id: triki_podrzucenie_bs
+    name: "Triki podrzucenie"
+    device_class: motion
+    icon: "mdi:arrow-up-bold"
+
+# ---------------------------------------------------------------------------
+# Skrypty resetów czujników gestów (pulse 1 s)
+# mode: restart – nowy gest odświeża odliczanie
+# ---------------------------------------------------------------------------
+script:
+  - id: s_off_obrot_prawo
+    mode: restart
+    then:
+      - delay: 1s
+      - binary_sensor.template.publish:
+          id: triki_obrot_prawo
+          state: false
+
+  - id: s_off_obrot_lewo
+    mode: restart
+    then:
+      - delay: 1s
+      - binary_sensor.template.publish:
+          id: triki_obrot_lewo
+          state: false
+
+  - id: s_off_odwrocenie
+    mode: restart
+    then:
+      - delay: 1s
+      - binary_sensor.template.publish:
+          id: triki_odwrocenie_bs
+          state: false
+
+  - id: s_off_podrzucenie
+    mode: restart
+    then:
+      - delay: 1s
+      - binary_sensor.template.publish:
+          id: triki_podrzucenie_bs
+          state: false
+
+# ---------------------------------------------------------------------------
+# Przycisk – ręczne rozłączenie / reconnect (opcjonalny)
+# ---------------------------------------------------------------------------
+button:
+  - platform: template
+    name: "Triki reconnect"
+    icon: "mdi:bluetooth-connect"
+    on_press:
+      - lambda: |-
+          id(triki_ble).disconnect();
+
+# ---------------------------------------------------------------------------
+# Interwał – aktualizacja statusu co 5 s
+# ---------------------------------------------------------------------------
+interval:
+  - interval: 5s
+    then:
+      - binary_sensor.template.publish:
+          id: triki_status
+          state: !lambda "return id(triki_ble).connected();"
+
+  # ---------------------------------------------------------------------------
+  # Auto-rozłączenie po 3 min braku aktywności
+  # ---------------------------------------------------------------------------
+  - interval: 10s
+    then:
+      - lambda: |-
+          if (!id(triki_ble).connected()) return;
+          uint32_t now_ms = millis();
+          uint32_t last   = id(g_last_activity_ms);
+          if (last == 0) return;  // jeszcze nie było żadnego gestu
+          if ((now_ms - last) >= 180000UL) {
+            ESP_LOGI("triki", "Brak aktywności przez 3 min – rozłączam");
+            id(triki_ble).disconnect();
+          }
