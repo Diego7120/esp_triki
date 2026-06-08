@@ -1,26 +1,13 @@
-# Triki IMU – ESPHome Bridge
+# triki_esphome.yaml
 
-ESP32 (M5Stack Atom Echo) łączy się z kapslem **Triki** przez BLE, dekoduje strumień IMU i wykrywa gesty, które są dostępne jako encje w **Home Assistant** przez natywne API ESPHome.
-
----
-
-## Pliki
-
-| Plik | Opis |
-|---|---|
-| `triki_esphome.yaml` | Konfiguracja ESPHome dla ESP32 |
-| `triki.yaml` | Pakiet HA – sensory MQTT (opcjonalne) |
-| `triki_ha.yaml` | Przykładowe automatyzacje HA |
-| `triki_reader.py` | Skrypt Python odczytujący Triki przez BLE na PC |
-| `triki_sleep_test.py` | Skrypt mierzący czas uśpienia kapsla |
-| `triki_data.csv` | Dane z ostatniego nagrania IMU |
+Konfiguracja ESPHome dla **M5Stack Atom Echo** (ESP32), która łączy się z kapslem **Triki** przez BLE, dekoduje strumień IMU i wykrywa gesty dostępne jako encje w **Home Assistant**.
 
 ---
 
 ## Wymagania
 
-- **Sprzęt:** M5Stack Atom Echo (ESP32 PICO-D4) lub dowolny ESP32
-- **Oprogramowanie:** [ESPHome](https://esphome.io) ≥ 2026.5
+- M5Stack Atom Echo (ESP32 PICO-D4) lub dowolny ESP32
+- [ESPHome](https://esphome.io) ≥ 2026.5
 
 ---
 
@@ -28,7 +15,7 @@ ESP32 (M5Stack Atom Echo) łączy się z kapslem **Triki** przez BLE, dekoduje s
 
 ### 1. Znajdź MAC kapsla
 
-Wgraj konfigurację z domyślnym placeholderem MAC, naciśnij przycisk na Triki i sprawdź logi:
+Wgraj plik z domyślnym placeholderem MAC, naciśnij przycisk na Triki i sprawdź logi:
 
 ```
 Found device: Triki 2077004784  MAC: C6:EE:D1:E8:53:5B
@@ -48,7 +35,7 @@ wifi_ssid: "NazwaSieci"
 wifi_password: "HasloWifi"
 ```
 
-### 4. Wgraj firmware przez USB
+### 4. Wgraj przez USB
 
 ```bash
 esphome run triki_esphome.yaml
@@ -68,7 +55,7 @@ Kolejne aktualizacje można wgrywać przez OTA.
 | `binary_sensor.triki_obrot_lewo` | Binary | Puls 1 s po obrocie w lewo |
 | `binary_sensor.triki_odwrocenie` | Binary | Puls 1 s po odwróceniu |
 | `binary_sensor.triki_podrzucenie` | Binary | Puls 1 s po podrzuceniu |
-| `sensor.triki_bateria` | Sensor | Poziom baterii (%) przez BLE Battery Service |
+| `sensor.triki_bateria` | Sensor | Poziom baterii (%) z BLE Battery Service |
 | `button.triki_reconnect` | Button | Ręczne rozłączenie / ponowne połączenie |
 
 ---
@@ -82,23 +69,23 @@ Kolejne aktualizacje można wgrywać przez OTA.
 | `ODWROCENIE` | Zmiana orientacji góra ↔ dół |
 | `PODRZUCENIE` | Swobodny spadek ≥ 60 ms |
 
-Binary sensory gestów włączają się na **1 sekundę** i automatycznie wracają do `off`. Można ich używać bezpośrednio jako wyzwalaczy w automatyzacjach HA.
+Binary sensory gestów włączają się na **1 sekundę** i automatycznie wracają do `off`.
 
 ---
 
 ## Zarządzanie połączeniem
 
-- **Auto-rozłączenie:** po **3 minutach** braku jakiegokolwiek gestu ESP rozłącza BLE (oszczędność baterii kapsla)
-- **Blokada reconnect:** po rozłączeniu ESP czeka **310 sekund** zanim zacznie ponownie szukać kapsla
+- **Auto-rozłączenie:** po **3 minutach** braku gestu ESP rozłącza BLE
+- **Blokada reconnect:** po rozłączeniu ESP czeka **310 s** zanim zacznie ponownie szukać kapsla
 - **Ręczne połączenie:** naciśnij przycisk na kapslu – po 310 s ESP automatycznie się połączy
 
-> Czas 310 s jest celowo nieco dłuższy niż czas uśpienia kapsla (~5 min), żeby nie budzić go zaraz po zaśnięciu.
+> 310 s > ~5 min uśpienia kapsla, żeby nie budzić go zaraz po zaśnięciu.
 
 ---
 
 ## Parametry detekcji gestów
 
-Wszystkie wartości można zmodyfikować bezpośrednio w lambdzie `triki_raw_sensor`:
+Edytuj w lambdzie sensora `triki_raw_sensor`:
 
 | Parametr | Wartość | Opis |
 |---|---|---|
@@ -113,22 +100,3 @@ Wszystkie wartości można zmodyfikować bezpośrednio w lambdzie `triki_raw_sen
 | `CD_FLIP` | 1500 ms | Cooldown między odwróceniami |
 | `CD_TOSS` | 1000 ms | Cooldown między podrzuceniami |
 
----
-
-## Narzędzia pomocnicze
-
-### triki_reader.py – odczyt na PC
-
-```bash
-pip install bleak
-python triki_reader.py              # zapis do triki_data.csv
-python triki_reader.py --duration 30 --raw   # 30 s z podglądem surowych danych
-```
-
-### triki_sleep_test.py – pomiar czasu uśpienia
-
-```bash
-python triki_sleep_test.py
-```
-
-Naciśnij przycisk na kapslu, odłóż i nie ruszaj. Skrypt poinformuje po ilu sekundach kapsel przestał być wykrywalny.
